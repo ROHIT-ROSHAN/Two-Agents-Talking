@@ -1,0 +1,450 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Two Agents Talking - AWS Deployment Guide</title><style>
+body{font-family:Segoe UI,system-ui,sans-serif;max-width:900px;margin:40px auto;padding:0 20px;line-height:1.6;color:#1a1d2b;background:#fbfbfe}
+h1{border-bottom:3px solid #6366f1;padding-bottom:8px}
+h2{margin-top:44px;border-bottom:1px solid #d9dbe8;padding-bottom:4px;color:#312e81}
+h3{margin-top:28px;color:#3730a3}
+code{background:#eef0fa;padding:2px 6px;border-radius:4px;font-size:.92em}
+pre{background:#0f172a;color:#e2e8f0;padding:14px 16px;border-radius:8px;overflow-x:auto}
+pre code{background:none;color:inherit;padding:0}
+table{border-collapse:collapse;width:100%;margin:16px 0;font-size:.95em}
+th,td{border:1px solid #d9dbe8;padding:8px 10px;text-align:left;vertical-align:top}
+th{background:#eef0fa}
+hr{border:0;border-top:1px solid #d9dbe8;margin:36px 0}
+</style></head>
+<body><h1 id="deploying-two-agents-talking-to-aws-ecr-ecs-fargate">Deploying Two Agents Talking to AWS (ECR + ECS Fargate)</h1>
+<p>This guide explains what was built, why each piece exists, and how the pieces connect. It is written for someone new to containers and AWS. Read the "Concepts" section first; the rest refers back to it.</p>
+<p>Live address at the time of writing (only reachable from the IP allowed by the security group):</p>
+<pre><code>http://two-agents-alb-912410504.us-east-1.elb.amazonaws.com/
+</code></pre>
+<p>Account <code>875811826296</code>, region <code>us-east-1</code>.</p>
+<hr />
+<h2 id="1-concepts">1. Concepts</h2>
+<h3 id="container">Container</h3>
+<p>A container is a packaged program together with everything it needs to run: Python, the libraries, and the code. It runs the same way on your laptop and on AWS. Think of it as a sealed box with a fixed set of contents.</p>
+<h3 id="docker-and-the-dockerfile">Docker and the Dockerfile</h3>
+<p>Docker is the tool that builds and runs containers. The <code>Dockerfile</code> is the recipe. In this project it has two stages:</p>
+<ol>
+<li><strong>Build the UI.</strong> Uses a Node.js image to run <code>npm run build</code>, which turns the React code into plain HTML, CSS and JavaScript files in <code>ui/dist</code>.</li>
+<li><strong>Build the backend.</strong> Uses a Python image, installs <code>backend/requirements.txt</code>, copies the backend code, and copies the built UI in.</li>
+</ol>
+<p>The result is one image that contains the API and the web page.</p>
+<h3 id="image">Image</h3>
+<p>An image is the built, frozen result of the Dockerfile. A container is a running copy of an image. You can build one image and run it many times.</p>
+<h3 id="registry-and-ecr">Registry and ECR</h3>
+<p>A registry stores images so other machines can download them. <strong>ECR (Elastic Container Registry)</strong> is AWS's registry. A <strong>repository</strong> in ECR holds the versions of one image. Here the repository is <code>two-agents-talking</code>.</p>
+<ul>
+<li><strong>Tag</strong>: a human-friendly name for a version, like <code>latest</code>. <code>latest</code> is the default and moves when you push.</li>
+<li><strong>Digest</strong>: a fingerprint of the exact image contents, like <code>sha256:5b83f6d6...</code>. The digest never changes for the same contents, so it's the reliable way to check which version is running.</li>
+</ul>
+<h3 id="ecs-elastic-container-service">ECS (Elastic Container Service)</h3>
+<p>ECS runs containers on AWS and keeps them running. You describe what you want, and ECS makes it happen. Its main objects:</p>
+<table>
+<thead>
+<tr>
+<th>Object</th>
+<th>What it is</th>
+<th>In this project</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Cluster</strong></td>
+<td>A logical group that holds services and tasks</td>
+<td><code>two-agents</code></td>
+</tr>
+<tr>
+<td><strong>Task definition</strong></td>
+<td>A blueprint: which image, how much CPU and memory, which ports, which environment variables, which roles, where logs go. It is versioned (<code>:1</code>, <code>:2</code>, ...).</td>
+<td><code>two-agents-talking:2</code></td>
+</tr>
+<tr>
+<td><strong>Task</strong></td>
+<td>One running copy of a task definition</td>
+<td>One running container</td>
+</tr>
+<tr>
+<td><strong>Service</strong></td>
+<td>Keeps a desired number of tasks running, replaces failed ones, and registers them with a load balancer</td>
+<td><code>two-agents-service</code>, desired count 1</td>
+</tr>
+</tbody>
+</table>
+<p>A new task definition revision doesn't change anything by itself. A service must be told to use it, which is what a deployment does.</p>
+<h3 id="fargate">Fargate</h3>
+<p>Fargate is the ECS mode where AWS manages the servers. You never see or patch an EC2 machine; you only specify CPU and memory per task. The alternative, EC2 launch type, means you manage the machines yourself.</p>
+<h3 id="cpu-and-memory-units">CPU and memory units</h3>
+<ul>
+<li><code>512</code> CPU units is half a vCPU; <code>1024</code> is one vCPU.</li>
+<li><code>1024</code> MB is 1 GB of memory.</li>
+<li>The task definition's CPU and memory are for the whole task. Fargate only accepts certain pairs.</li>
+</ul>
+<h3 id="architecture">Architecture</h3>
+<p><code>X86_64</code> (also called amd64) is the common Intel/AMD chip type. <code>ARM64</code> is used by Graviton and by Apple Silicon Macs. The image and the task definition must agree. The task definition here says <code>X86_64</code>.</p>
+<h3 id="vpc-subnets-and-availability-zones">VPC, subnets and availability zones</h3>
+<ul>
+<li><strong>VPC (Virtual Private Cloud)</strong>: your private network inside AWS. This project uses the default VPC <code>vpc-0767ff510f636a04c</code>.</li>
+<li><strong>Subnet</strong>: a range of IP addresses inside the VPC, tied to one availability zone (a data centre). Two subnets in different zones are used so the load balancer survives one zone failing: <code>subnet-0a2a6b6a63112f892</code> (us-east-1b) and <code>subnet-0ae9b6194a5f5da45</code> (us-east-1a).</li>
+<li><strong>Public IP (assignPublicIp = ENABLED)</strong>: the task gets a public address so it can pull its image from ECR and call Bedrock without a NAT gateway. This is cheaper but less locked down than private subnets with a NAT gateway.</li>
+</ul>
+<h3 id="security-group">Security group</h3>
+<p>A security group is a firewall attached to a resource. It lists which traffic is allowed in (inbound) and out. Traffic not listed is blocked. Two groups are used here:</p>
+<ul>
+<li><strong>ALB security group</strong> <code>sg-00e44ea7b226ac056</code> (<code>two-agents-alb-sg</code>): allows inbound TCP port 80 from <code>49.37.161.59/32</code> only, which is your IP. The <code>/32</code> means exactly one address.</li>
+<li><strong>Service security group</strong> <code>sg-04fc3ff142f32848f</code>: attached to the task.</li>
+</ul>
+<h3 id="ports-80-443-8000-and-8080">Ports: 80, 443, 8000 (and 8080)</h3>
+<p>A port is a numbered door on a machine. Traffic for different services uses different ports.</p>
+<ul>
+<li><strong>80</strong>: the standard unencrypted web port (HTTP). The load balancer listens here, so the URL has no port number in it.</li>
+<li><strong>443</strong>: the standard encrypted port (HTTPS). Not set up yet; needed before sharing the link widely.</li>
+<li><strong>8000</strong>: the port the <strong>application</strong> listens on inside the container. Uvicorn is started with <code>--port 8000</code> in the Dockerfile. This is the "container port".</li>
+<li><strong>8080</strong>: a port that AWS's AgentCore Runtime expects. We considered AgentCore earlier, then chose ECS only, so 8080 is not used.</li>
+<li><strong>5173</strong>: the Vite development server on your laptop. Not used in AWS, because the built UI is served by the backend.</li>
+</ul>
+<p>Traffic flow: a browser connects to port 80 on the load balancer, which forwards it to port 8000 on the task.</p>
+<h3 id="application-load-balancer-alb">Application Load Balancer (ALB)</h3>
+<p>The load balancer is the public entrance. It has:</p>
+<ul>
+<li><strong>Listener</strong>: "listen on port X with protocol Y and do Z". Here: port 80, HTTP, forward to the target group. An HTTPS listener on 443 would be added later.</li>
+<li><strong>Target group</strong>: the list of places traffic can go. Here: IP targets on port 8000, found by ECS as tasks start and stop.</li>
+<li><strong>Health check</strong>: the load balancer calls <code>GET /api/health</code> every few seconds. A target that answers <code>200</code> is <code>healthy</code>; one that doesn't is removed from rotation. This is why <code>/api/health</code> exists in <code>views.py</code>.</li>
+<li><strong>Idle timeout</strong>: how long a connection can sit with no data. Set to 300 seconds, because a debate turn can take a while between streamed events.</li>
+</ul>
+<h3 id="iam-roles-and-policies">IAM, roles and policies</h3>
+<p>IAM controls who and what may do what in AWS.</p>
+<ul>
+<li><strong>Role</strong>: an identity that a service can assume. Roles have no password.</li>
+<li><strong>Policy</strong>: a list of allowed actions, attached to a role.</li>
+<li><strong>Execution role</strong> (<code>ecsTaskExecutionRole</code>): used by <strong>ECS itself</strong>, to pull the image from ECR and write logs to CloudWatch. It has the managed policy <code>AmazonECSTaskExecutionRolePolicy</code>.</li>
+<li><strong>Task role</strong> (<code>two-agents-task-role</code>): used by <strong>your application code</strong> while it runs. It gives the app permission to call Bedrock. It has an inline policy <code>bedrock-invoke</code>, which allows <code>bedrock:InvokeModel</code> and <code>bedrock:InvokeModelWithResponseStream</code>.</li>
+</ul>
+<p>The app needs no AWS keys: boto3 finds the task role automatically. That's why the keys in <code>config.ini</code> never go into the image or the task definition.</p>
+<h3 id="cloudwatch-logs">CloudWatch Logs</h3>
+<p>Everything the app prints to stdout is sent to CloudWatch Logs. The log group <code>/ecs/two-agents-talking</code> collects it, and each task writes to a stream prefixed <code>app</code>. The app logs through Python's <code>logging</code>, so these logs show each debate, switch and error.</p>
+<hr />
+<h2 id="2-architecture">2. Architecture</h2>
+<pre><code>Browser
+   |  HTTP port 80 (only from your IP)
+   v
+Application Load Balancer  (two-agents-alb)          public subnets, 2 AZs
+   |  forwards to target group (two-agents-tg)
+   |  health check: GET /api/health on port 8000
+   v
+Fargate task  (container &quot;app&quot;)                      public IP, 512 CPU / 1 GB
+   |  uvicorn listens on 0.0.0.0:8000
+   |  FastAPI serves /api/* and the built UI at /
+   |  calls Bedrock using the task role
+   v
+Amazon Bedrock (us-east-1)  -- Nova Pro and Gemma models
+
+Image source: ECR repo two-agents-talking  --pulled by ECS via the execution role
+Logs:          CloudWatch log group /ecs/two-agents-talking
+</code></pre>
+<hr />
+<h2 id="3-what-was-built-locally-code-changes">3. What was built locally (code changes)</h2>
+<p>These changes were made so the app could run in a container and in production.</p>
+<table>
+<thead>
+<tr>
+<th>Change</th>
+<th>File</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Split code into classes and modules</td>
+<td><code>backend/services/*</code>, <code>views.py</code>, <code>schemas.py</code>, <code>server.py</code></td>
+<td>Clear structure, one job per file</td>
+</tr>
+<tr>
+<td>Logging instead of <code>print</code></td>
+<td><code>utils/logging_setup.py</code>, all services</td>
+<td>Logs go to stdout, which CloudWatch collects</td>
+</tr>
+<tr>
+<td>Health route <code>GET /api/health</code></td>
+<td><code>views.py</code></td>
+<td>The load balancer checks this to decide if the task is healthy</td>
+</tr>
+<tr>
+<td>Serve the built UI from FastAPI</td>
+<td><code>server.py</code> (<code>StaticFiles</code> mount)</td>
+<td>One container serves the page and the API, so the browser stays on one address and CORS isn't needed</td>
+</tr>
+<tr>
+<td>Dockerfile with two stages</td>
+<td><code>Dockerfile</code></td>
+<td>Builds the UI and the backend into one image</td>
+</tr>
+<tr>
+<td><code>.dockerignore</code></td>
+<td><code>.dockerignore</code></td>
+<td>Keeps <code>config.ini</code> (with AWS keys), <code>memory.json</code>, <code>venv</code> and <code>node_modules</code> out of the image</td>
+</tr>
+<tr>
+<td>Optional <code>config.ini</code>, environment overrides for non-model settings</td>
+<td><code>services/settings.py</code></td>
+<td>The container has no config file; region and similar values can come from the task definition</td>
+</tr>
+<tr>
+<td>Model IDs moved into code</td>
+<td><code>constants/constants.py</code></td>
+<td>Production model changes go through code review and a new image, not a hand-edited setting</td>
+</tr>
+<tr>
+<td>Automatic fallback and judge switching</td>
+<td><code>services/conversation_service.py</code>, <code>services/judge.py</code>, <code>services/model_switcher.py</code></td>
+<td>A broken model ID is replaced automatically; a poor reply can trigger a switch</td>
+</tr>
+</tbody>
+</table>
+<h3 id="building-and-testing-the-image-locally">Building and testing the image locally</h3>
+<pre><code>docker build -t two-agents:local .
+docker run -d --name two-agents-test -p 8000:8000 two-agents:local
+curl http://localhost:8000/api/health
+</code></pre>
+<ul>
+<li><code>docker build</code> runs the Dockerfile and creates the image <code>two-agents:local</code>.</li>
+<li><code>docker run -d</code> starts a container in the background. <code>-p 8000:8000</code> maps your laptop's port 8000 to the container's port 8000.</li>
+<li>The test was run with <code>config.ini</code> mounted read-only (<code>-v</code>), then again without it, to confirm the models come from code.</li>
+</ul>
+<hr />
+<h2 id="4-what-was-built-on-aws-and-why">4. What was built on AWS, and why</h2>
+<p>Read this section as "how the setup is put together and how you would rebuild it". Only the ECR repository and the image push were done in this session. The other resources were already in the account when it was checked (see section 5), so the commands below are the equivalent steps, shown so you can understand or recreate them.</p>
+<h3 id="step-1-secure-the-account-not-completed">Step 1: Secure the account (not completed)</h3>
+<p>The AWS access key used by the app is in <code>config.ini</code>. Keys in project files can leak. The recommended fix is to rotate the key and use the task role. You chose to keep the key in the codebase for now, so this remains open.</p>
+<h3 id="step-2-configure-the-cli-credentials">Step 2: Configure the CLI credentials</h3>
+<p>The AWS CLI was not installed on the machine, so the work was done with <strong>boto3</strong> (the AWS SDK for Python). The keys from <code>config.ini</code> were read in memory by the scripts, which were stored in a temp folder outside the project. Equivalent CLI commands are shown in each step.</p>
+<p>Check which account the keys belong to:</p>
+<pre><code>aws sts get-caller-identity
+</code></pre>
+<p>Result: <code>arn:aws:iam::875811826296:user/rohit-cli-user</code>.</p>
+<h3 id="step-3-create-the-ecr-repository-and-push-the-image">Step 3: Create the ECR repository and push the image</h3>
+<p>Why: ECS can only run images it can pull from a registry; your laptop's image isn't reachable from AWS.</p>
+<pre><code>aws ecr create-repository --repository-name two-agents-talking --image-scanning-configuration scanOnPush=true --region us-east-1
+aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 875811826296.dkr.ecr.us-east-1.amazonaws.com
+docker tag two-agents:local 875811826296.dkr.ecr.us-east-1.amazonaws.com/two-agents-talking:latest
+docker push 875811826296.dkr.ecr.us-east-1.amazonaws.com/two-agents-talking:latest
+</code></pre>
+<p>What each does:
+- <code>create-repository</code>: makes an empty repository. <code>scanOnPush</code> makes AWS scan the image for known vulnerabilities.
+- <code>get-login-password</code> + <code>docker login</code>: gets a temporary password from AWS and logs Docker into the registry.
+- <code>docker tag</code>: gives the local image the full ECR name.
+- <code>docker push</code>: uploads the layers.</p>
+<p>Result: digest <code>sha256:5b83f6d6f8b5f446b478201c8a481f61472867f56c1a0b3d34aab8ee60abd053</code>, pushed 2026-11-16.</p>
+<h3 id="step-4-iam-roles">Step 4: IAM roles</h3>
+<p>Why: the task needs permission to pull the image and write logs (execution role), and the app needs permission to call Bedrock (task role).</p>
+<ul>
+<li><code>ecsTaskExecutionRole</code>: trusts <code>ecs-tasks.amazonaws.com</code>, has <code>AmazonECSTaskExecutionRolePolicy</code>.</li>
+<li><code>two-agents-task-role</code>: trusts <code>ecs-tasks.amazonaws.com</code>, has the inline policy from <code>deploy/ecs/task-role-policy.json</code> (named <code>bedrock-invoke</code> in the account).</li>
+</ul>
+<p>The trust policy says "ECS tasks may assume this role". Without it, the role can't be used.</p>
+<h3 id="step-5-log-group">Step 5: Log group</h3>
+<pre><code>aws logs create-log-group --log-group-name /ecs/two-agents-talking --region us-east-1
+</code></pre>
+<p>Creates the place where container output lands. Without it, the task can't start (the awslogs driver fails).</p>
+<h3 id="step-6-task-definition">Step 6: Task definition</h3>
+<p>Defined in <code>deploy/ecs/task-definition.json</code>, then registered:</p>
+<pre><code>aws ecs register-task-definition --cli-input-json file://deploy/ecs/task-definition.json --region us-east-1
+</code></pre>
+<p>Key fields, explained:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Value</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>family</code></td>
+<td><code>two-agents-talking</code></td>
+<td>The name; revisions are numbered under it</td>
+</tr>
+<tr>
+<td><code>networkMode</code></td>
+<td><code>awsvpc</code></td>
+<td>Each task gets its own network interface and IP, which is what Fargate requires</td>
+</tr>
+<tr>
+<td><code>requiresCompatibilities</code></td>
+<td><code>FARGATE</code></td>
+<td>Run on Fargate</td>
+</tr>
+<tr>
+<td><code>cpu</code> / <code>memory</code></td>
+<td><code>512</code> / <code>1024</code></td>
+<td>Half a vCPU and 1 GB</td>
+</tr>
+<tr>
+<td><code>runtimePlatform</code></td>
+<td><code>X86_64</code>, <code>LINUX</code></td>
+<td>Must match the image's architecture</td>
+</tr>
+<tr>
+<td><code>executionRoleArn</code></td>
+<td><code>ecsTaskExecutionRole</code></td>
+<td>Used by ECS to pull the image and write logs</td>
+</tr>
+<tr>
+<td><code>taskRoleArn</code></td>
+<td><code>two-agents-task-role</code></td>
+<td>Used by the app to call Bedrock</td>
+</tr>
+<tr>
+<td><code>image</code></td>
+<td>the ECR <code>:latest</code> URI</td>
+<td>What to run</td>
+</tr>
+<tr>
+<td><code>portMappings</code></td>
+<td><code>containerPort 8000</code></td>
+<td>The port the app listens on</td>
+</tr>
+<tr>
+<td><code>environment</code></td>
+<td><code>APP_BEDROCK_REGION=us-east-1</code></td>
+<td>Non-secret settings; model IDs are in code, not here</td>
+</tr>
+<tr>
+<td><code>logConfiguration</code></td>
+<td><code>awslogs</code> to <code>/ecs/two-agents-talking</code>, prefix <code>app</code></td>
+<td>Sends stdout to CloudWatch</td>
+</tr>
+</tbody>
+</table>
+<p>The account has revision <code>two-agents-talking:2</code>.</p>
+<h3 id="step-7-cluster">Step 7: Cluster</h3>
+<pre><code>aws ecs create-cluster --cluster-name two-agents --region us-east-1
+</code></pre>
+<p>A named group for the service. Free by itself; you pay for the tasks.</p>
+<h3 id="step-8-network-and-load-balancer">Step 8: Network and load balancer</h3>
+<ul>
+<li><strong>Application Load Balancer</strong> <code>two-agents-alb</code>, internet-facing, in the two subnets above.</li>
+<li><strong>Security group</strong> <code>two-agents-alb-sg</code>: inbound TCP 80 from <code>49.37.161.59/32</code> only.</li>
+<li><strong>Target group</strong> <code>two-agents-tg</code>: target type <code>ip</code>, protocol HTTP, port 8000, health check path <code>/api/health</code>.</li>
+<li><strong>Listener</strong>: HTTP port 80, default action forward to <code>two-agents-tg</code>.</li>
+</ul>
+<p>Why an IP target type: Fargate tasks have their own IP addresses (because of <code>awsvpc</code>), so the target group registers IPs rather than EC2 instances.</p>
+<p>Why the rule is limited to your IP: the app has no login, and every debate costs Bedrock tokens. Opening port 80 to the world would let anyone run up the bill.</p>
+<h3 id="step-9-service">Step 9: Service</h3>
+<pre><code>aws ecs create-service --cluster two-agents --service-name two-agents-service \
+  --task-definition two-agents-talking:2 --desired-count 1 --launch-type FARGATE \
+  --network-configuration &quot;awsvpcConfiguration={subnets=[subnet-0a2a6b6a63112f892,subnet-0ae9b6194a5f5da45],securityGroups=[sg-04fc3ff142f32848f],assignPublicIp=ENABLED}&quot; \
+  --load-balancers &quot;targetGroupArn=&lt;TG_ARN&gt;,containerName=app,containerPort=8000&quot;
+</code></pre>
+<p>What it does:
+- <code>desired-count 1</code>: keep one task running.
+- <code>load-balancers</code>: registers each new task in the target group, on container <code>app</code>, port 8000.
+- If a task crashes, the service starts a replacement.</p>
+<p>The service reached a steady state, and its deployment completed.</p>
+<h3 id="step-10-check-it-works">Step 10: Check it works</h3>
+<ul>
+<li><strong>Target health</strong>: <code>aws elbv2 describe-target-health --target-group-arn &lt;TG_ARN&gt;</code> showed <code>172.31.17.108</code> on port 8000 as <code>healthy</code>.</li>
+<li><strong>Health route</strong>: <code>curl http://&lt;ALB_DNS&gt;/api/health</code> returned <code>{"status":"ok"}</code>.</li>
+<li><strong>UI</strong>: <code>curl http://&lt;ALB_DNS&gt;/</code> returned 200 (the page loads in a browser).</li>
+<li><strong>Image match</strong>: the running task's image digest equals the ECR <code>latest</code> digest, so the running code is the code that was pushed.</li>
+<li><strong>Debate</strong>: a one-message conversation through the public URL streamed a turn from Alice on <code>amazon.nova-pro-v1:0</code>.</li>
+</ul>
+<hr />
+<h2 id="5-who-created-what">5. Who created what</h2>
+<p>The verification in this session found these already in place. The ECR repository was created in this session. For the rest, the record of who created them is not in this session. Confirm in the console (CloudTrail shows the creator) before you change or delete them.</p>
+<table>
+<thead>
+<tr>
+<th>Resource</th>
+<th>Name</th>
+<th>Created in this session?</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ECR repository</td>
+<td><code>two-agents-talking</code></td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>ECS cluster</td>
+<td><code>two-agents</code></td>
+<td>No, already existed</td>
+</tr>
+<tr>
+<td>Task definition</td>
+<td><code>two-agents-talking:2</code></td>
+<td>No, already existed</td>
+</tr>
+<tr>
+<td>ECS service</td>
+<td><code>two-agents-service</code></td>
+<td>No, already existed</td>
+</tr>
+<tr>
+<td>Load balancer</td>
+<td><code>two-agents-alb</code></td>
+<td>No, already existed</td>
+</tr>
+<tr>
+<td>Target group</td>
+<td><code>two-agents-tg</code></td>
+<td>No, already existed</td>
+</tr>
+<tr>
+<td>Security groups</td>
+<td><code>two-agents-alb-sg</code>, <code>sg-04fc3ff142f32848f</code></td>
+<td>No, already existed</td>
+</tr>
+<tr>
+<td>IAM roles</td>
+<td><code>ecsTaskExecutionRole</code>, <code>two-agents-task-role</code></td>
+<td>No, already existed</td>
+</tr>
+<tr>
+<td>Log group</td>
+<td><code>/ecs/two-agents-talking</code></td>
+<td>No, already existed</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="6-things-to-fix-before-sharing-the-link">6. Things to fix before sharing the link</h2>
+<ol>
+<li><strong>Add HTTPS.</strong> Request a certificate in ACM for your domain, add a listener on port 443, and redirect port 80 to it.</li>
+<li><strong>Keep access restricted.</strong> The security group allows only <code>49.37.161.59</code>. If your IP changes, you'll be locked out. Add authentication (for example Cognito on the listener) before opening it to others.</li>
+<li><strong>Rotate the AWS keys</strong> in <code>config.ini</code>. They're in a project file.</li>
+<li><strong>Memory resets on restart.</strong> <code>memory.json</code> lives in <code>/tmp</code> inside the container, so new tasks start empty. Store it in S3 or DynamoDB if it must persist.</li>
+<li><strong>Thinking text in replies.</strong> Nova returns <code>&lt;thinking&gt;</code> blocks, which the UI shows. Strip them in the backend.</li>
+<li><strong>Private subnets.</strong> Tasks currently have public IPs. Moving them to private subnets with a NAT gateway is more secure but costs more.</li>
+</ol>
+<hr />
+<h2 id="7-costs-and-how-to-stop-them">7. Costs and how to stop them</h2>
+<p>Charges while running:
+- Fargate task (per vCPU and GB per hour)
+- Application Load Balancer (per hour, even with no traffic)
+- ECR storage (small)
+- CloudWatch logs (small)
+- Bedrock tokens (per request, the main variable cost)</p>
+<p>To pause without deleting: set the service's desired count to 0.</p>
+<pre><code>aws ecs update-service --cluster two-agents --service two-agents-service --desired-count 0
+</code></pre>
+<p>To remove everything, delete in this order (things depend on each other): service, then cluster, then load balancer and target group, then security groups, then roles and log group if no longer needed, then the ECR repository.</p>
+<hr />
+<h2 id="8-glossary">8. Glossary</h2>
+<ul>
+<li><strong>ALB</strong>: Application Load Balancer, the public entry point.</li>
+<li><strong>ARN</strong>: Amazon Resource Name, a unique ID for an AWS resource.</li>
+<li><strong>AZ</strong>: availability zone, one data centre within a region.</li>
+<li><strong>CIDR</strong>: notation for an IP range, such as <code>49.37.161.59/32</code> (one address).</li>
+<li><strong>Digest</strong>: fingerprint of an image's contents.</li>
+<li><strong>Health check</strong>: the load balancer's periodic test of a target.</li>
+<li><strong>Image</strong>: packaged, built container contents.</li>
+<li><strong>Listener</strong>: the load balancer's rule for an incoming port and protocol.</li>
+<li><strong>Registry</strong>: storage for images (ECR here).</li>
+<li><strong>Role</strong>: an AWS identity a service can use, without a password.</li>
+<li><strong>Subnet</strong>: a slice of a VPC tied to one availability zone.</li>
+<li><strong>Target group</strong>: the set of destinations behind a load balancer.</li>
+<li><strong>Task</strong>: a running container managed by ECS.</li>
+<li><strong>Task definition</strong>: the versioned blueprint for a task.</li>
+</ul></body></html>

@@ -1,0 +1,34 @@
+{
+  "family": "two-agents-talking",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::875811826296:role/ecsTaskExecutionRole",
+  "taskRoleArn": "arn:aws:iam::875811826296:role/two-agents-task-role",
+  "containerDefinitions": [
+    {
+      "name": "app",
+      "image": "875811826296.dkr.ecr.us-east-1.amazonaws.com/two-agents-talking:latest",
+      "essential": true,
+      "portMappings": [
+        { "containerPort": 8000, "protocol": "tcp" }
+      ],
+      "environment": [
+        { "name": "APP_BEDROCK_REGION", "value": "us-east-1" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/two-agents-talking",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "app"
+        }
+      }
+    }
+  ]
+}
